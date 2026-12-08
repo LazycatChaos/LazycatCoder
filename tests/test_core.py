@@ -20,10 +20,10 @@ def test_public_api_exports():
     assert Agent is not None
     assert LLM is not None
     assert Config is not None
-    # 14 tools: bash, read_file, write_file, edit_file, delete_file,
+    # 15 tools: bash, python, read_file, write_file, edit_file, delete_file,
     #           glob, grep, agent, todo_write, web_search, fetch_url, project_structure, get_file_symbols,
     #           activate_tool
-    assert len(ALL_TOOLS) == 14
+    assert len(ALL_TOOLS) == 15
 
 
 # --- Config ---

@@ -1,22 +1,33 @@
 """Enhanced file editing with multiple operations and safety checks.
 
 Inspired by Claude Code's FileEditTool:
-- Read state tracking (timestamp-based)
+- Read state tracking (mtime/size based, not wall-clock TTL)
 - Content validation (check if old_string exists and is unique)
 - Quote style normalization (straight vs curly quotes)
 - Multiple match detection with helpful suggestions
 - Encoding and line ending preservation
 - Detailed error messages with line numbers
+- Unified diff output on success (capped, spill-aware)
 """
 
+import difflib
+import os
 import re
 from pathlib import Path
 from typing import Literal, Optional, Tuple, List
-from .base import Tool, ToolResult, ValidationResult
+from .base import Tool, ToolResult, ValidationResult, posix_path_hint
 
 
-# Track file read timestamps to prevent editing unread files
-_file_read_times: dict = {}
+# Track file read state to prevent editing unread/stale files.
+# Maps resolved path -> (st_mtime_ns, st_size). Comparing these two values
+# answers "has the file changed since we read it?" without guessing from
+# wall-clock time: a file read 20 minutes ago and untouched is still valid,
+# while a file modified by a shell command 2 seconds ago is not.
+_read_state: dict = {}
+
+# Unified diff output caps (see plan 2.1.2): keep the diff from flooding context.
+DIFF_MAX_LINES = 60
+DIFF_MAX_CHARS = 2000
 
 
 class EditFileTool(Tool):
@@ -91,7 +102,7 @@ class EditFileTool(Tool):
         if not p.exists():
             return ValidationResult(
                 valid=False,
-                message=f"Error: File does not exist: {file_path}",
+                message=f"Error: File does not exist: {file_path}{posix_path_hint(file_path)}",
                 error_code=1
             )
         
@@ -102,14 +113,26 @@ class EditFileTool(Tool):
                 error_code=2
             )
         
-        # Check if file was read recently (within last 10 minutes)
-        import time
-        read_time = _file_read_times.get(str(p), 0)
-        current_time = time.time()
-        if current_time - read_time > 600:  # 10 minutes
+        # Check the file has not changed since it was last read.
+        # mtime/size comparison (not a wall-clock TTL): a file read long ago but
+        # untouched is fine; a file modified by a shell command right after being
+        # read is not. This closes the hole where `python -c` edits a file and
+        # edit_file still believes its cached content is current.
+        try:
+            st = p.stat()
+        except OSError as e:
             return ValidationResult(
                 valid=False,
-                message=f"⚠️ File {file_path} was not read recently. Please read it first to ensure you have the latest content.",
+                message=f"Error: Cannot stat file: {e}",
+                error_code=3
+            )
+        if _read_state.get(str(p)) != (st.st_mtime_ns, st.st_size):
+            return ValidationResult(
+                valid=False,
+                message=(
+                    f"Error: {file_path} changed since it was last read "
+                    f"(possibly by a shell command). Re-read it first."
+                ),
                 error_code=3,
                 meta={"suggestion": "read_file"}
             )
@@ -213,6 +236,45 @@ class EditFileTool(Tool):
         
         return ValidationResult(valid=True)
 
+    def _build_diff(self, old_content: str, new_content: str, file_path: str) -> str:
+        """Build a capped unified diff between the stored-state contents.
+
+        Both inputs must be in storage form (line endings preserved) so that a
+        CRLF file does not produce a diff where every line appears changed.
+        """
+        old_lines = old_content.splitlines(keepends=True)
+        new_lines = new_content.splitlines(keepends=True)
+
+        diff_lines = list(difflib.unified_diff(
+            old_lines, new_lines,
+            fromfile=f"a/{Path(file_path).name}",
+            tofile=f"b/{Path(file_path).name}",
+            n=3,
+        ))
+        if not diff_lines:
+            return ""
+
+        # Normalize line endings inside the diff body so the output is readable
+        # regardless of the file's storage form.
+        rendered = []
+        for line in diff_lines:
+            line = line.replace('\r\n', '\n').replace('\r', '\n')
+            if not line.endswith('\n'):
+                # difflib omits the trailing newline marker; make it explicit.
+                line += '\n\\ No newline at end of file\n'
+            rendered.append(line)
+
+        # Cap by line count and character count.
+        total = len(rendered)
+        kept = rendered[:DIFF_MAX_LINES]
+        text = "".join(kept)
+        if len(text) > DIFF_MAX_CHARS:
+            text = text[:DIFF_MAX_CHARS]
+            kept = text.splitlines(keepends=True)
+        if total > len(kept):
+            text += f"[diff truncated: {total - len(kept)} more lines]\n"
+        return text
+
     def _normalize_quotes(self, text: str) -> str:
         """Normalize curly quotes to straight quotes."""
         # Map curly quotes to straight quotes
@@ -279,8 +341,11 @@ class EditFileTool(Tool):
         p = Path(file_path).expanduser().resolve()
         
         try:
-            # Read file with original encoding detection
-            content = p.read_text(encoding="utf-8")
+            # Read with newline="" so line endings are preserved verbatim.
+            # read_text() applies universal-newline translation, which would
+            # make the CRLF detection below always see plain "\n".
+            with open(p, "r", encoding="utf-8", newline="") as fh:
+                content = fh.read()
             original_content = content
             
             # Detect line ending style
@@ -339,22 +404,21 @@ class EditFileTool(Tool):
             if line_ending != '\n':
                 content = content.replace('\n', line_ending)
             
-            # Write back
-            p.write_text(content, encoding="utf-8")
-            
-            # Generate diff summary
-            old_lines = original_content.splitlines()
-            new_lines = content.splitlines()
-            
-            added = len(new_lines) - len(old_lines)
-            if added > 0:
-                change_summary = f"Added {added} line(s)"
-            elif added < 0:
-                change_summary = f"Removed {-added} line(s)"
-            else:
-                change_summary = f"Modified {len([i for i, (o, n) in enumerate(zip(old_lines, new_lines)) if o != n])} line(s)"
-            
-            # Show preview of changes
+            # Write back. newline="" disables platform translation: content
+            # already carries the file's original line endings, and letting
+            # Python translate again would turn LF files into CRLF on Windows.
+            with open(p, "w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+
+            # Refresh read state: the file on disk is now exactly what we wrote,
+            # so a follow-up edit should not be rejected as "changed since read".
+            try:
+                st = p.stat()
+                _read_state[str(p)] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+
+            # Build the result: header + unified diff (capped).
             preview_lines = []
             if command == "replace":
                 preview_lines.append(f"Replaced text in {file_path}")
@@ -364,15 +428,13 @@ class EditFileTool(Tool):
                 preview_lines.append(f"Appended to {file_path}")
             elif command == "prepend":
                 preview_lines.append(f"Prepended to {file_path}")
-            
-            preview_lines.append(f"{change_summary}")
-            
-            # Show first few lines of new content
-            new_content_preview = new_string[:200]
-            if len(new_string) > 200:
-                new_content_preview += "..."
-            preview_lines.append(f"New content preview: {new_content_preview}")
-            
+
+            diff_text = self._build_diff(original_content, content, file_path)
+            if diff_text:
+                preview_lines.append(diff_text.rstrip('\n'))
+            else:
+                preview_lines.append("(no textual change)")
+
             return ToolResult(success=True, content="\n".join(preview_lines))
         
         except Exception as e:
@@ -387,6 +449,9 @@ class EditFileTool(Tool):
 
 def record_file_read(file_path: str):
     """Record that a file was read (call this from ReadFileTool)."""
-    import time
     p = Path(file_path).expanduser().resolve()
-    _file_read_times[str(p)] = time.time()
+    try:
+        st = p.stat()
+    except OSError:
+        return
+    _read_state[str(p)] = (st.st_mtime_ns, st.st_size)

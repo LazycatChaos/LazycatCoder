@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from typing import Optional
-from .base import Tool, ToolResult, ValidationResult
+from .base import Tool, ToolResult, ValidationResult, posix_path_hint
 from .edit import record_file_read
 
 
@@ -13,12 +13,14 @@ class ReadFileTool(Tool):
     description = (
         "Read a file's contents with line numbers. "
         "Always read a file before editing it. "
-        "Use offset and limit parameters to read specific portions of large files."
+        "Use offset and limit parameters to read specific portions of large files. "
+        "ALWAYS use this instead of bash cat/head/tail/Get-Content for reading files. "
     )
 
     prompt_snippet = "Read file contents with line numbers."
     prompt_guidelines = [
         "Always read a file before editing it. Use offset and limit for large files.",
+        "ALWAYS use this tool instead of bash cat/head/tail/Get-Content for reading files.",
     ]
 
     search_hint = "read file contents"
@@ -57,25 +59,29 @@ class ReadFileTool(Tool):
     def validate_input(self, file_path: str, **kwargs) -> ValidationResult:
         """Validate input parameters."""
         p = Path(file_path).expanduser().resolve()
-        
+
         if not p.exists():
             return ValidationResult(
                 valid=False,
-                message=f"Error: File does not exist: {file_path}",
+                message=f"Error: File does not exist: {file_path}{posix_path_hint(file_path)}",
                 error_code=1
             )
-        
+
         if not p.is_file():
             return ValidationResult(
                 valid=False,
-                message=f"Error: Path is not a file: {file_path}",
+                message=f"Error: Path is not a file: {file_path}{posix_path_hint(file_path)}",
                 error_code=2
             )
-        
+
+        # 1.2: spill 文件（bash 截断落盘）豁免大小限制——它们就是要按
+        # offset/limit 分页读的，10MB 拦截会把确定性出口变死胡同
+        is_spill = ".lazycatcoder" in p.parts or "lazycatcoder-spill" in p.parts
+
         # Check file size (warn for very large files)
         try:
             file_size = p.stat().st_size
-            if file_size > 10 * 1024 * 1024:  # 10MB
+            if file_size > 10 * 1024 * 1024 and not is_spill:  # 10MB
                 return ValidationResult(
                     valid=False,
                     message=f"⚠️ File is very large ({file_size / 1024 / 1024:.1f}MB). Consider using offset/limit to read portions.",
@@ -88,7 +94,7 @@ class ReadFileTool(Tool):
                 message=f"Error checking file size: {e}",
                 error_code=4
             )
-        
+
         return ValidationResult(valid=True)
 
     def execute(

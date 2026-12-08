@@ -7,7 +7,7 @@ the codebase layout without needing multiple ls/cd calls.
 import os
 from pathlib import Path
 from typing import Optional
-from .base import Tool, ToolResult, ValidationResult
+from .base import Tool, ToolResult, ValidationResult, posix_path_hint
 
 
 class ProjectStructureTool(Tool):
@@ -70,7 +70,7 @@ class ProjectStructureTool(Tool):
             if not p.exists():
                 return ValidationResult(
                     valid=False,
-                    message=f"Error: Path does not exist: {path}",
+                    message=f"Error: Path does not exist: {path}{posix_path_hint(path)}",
                     error_code=1,
                 )
             if not p.is_dir():

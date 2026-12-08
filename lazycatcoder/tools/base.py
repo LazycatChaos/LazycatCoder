@@ -1,5 +1,6 @@
 """Enhanced base class for all tools with validation and permissions."""
 
+import re
 import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -53,12 +54,51 @@ class ValidationResult:
     meta: dict = field(default_factory=dict)
 
 
+# POSIX 风格盘符路径 → Windows 盘符。覆盖三种常见方言：
+#   /d/foo        Git Bash (MSYS2)
+#   /mnt/d/foo    WSL
+#   /cygdrive/d/foo  Cygwin
+_POSIX_DRIVE_RE = re.compile(r"^/(?:mnt/|cygdrive/)?([a-zA-Z])(/.*)?$")
+
+
+def posix_path_hint(path: str) -> str:
+    """若 path 是 POSIX 风格盘符路径，返回一句纠正提示；否则返回空串。
+
+    工具层只认 Windows 路径（D:/foo）——POSIX 路径是 Git Bash 内部的方言，
+    不回流到工具层。模型写错时给出可直接照抄的正确写法，避免反复试错。
+    """
+    if not path or not path.startswith("/"):
+        return ""
+    m = _POSIX_DRIVE_RE.match(path)
+    if not m:
+        return ""
+    drive, rest = m.group(1).upper(), (m.group(2) or "")
+    return (
+        f"\nHint: '{path}' is a POSIX-style path (Git Bash / WSL). "
+        f"Tools require Windows paths — use '{drive}:{rest}' instead."
+    )
+
+
 @dataclass
 class PermissionDecision:
     """Permission decision for tool execution."""
     behavior: Literal["allow", "deny", "ask", "passthrough"] = "allow"
     message: str = ""
     updated_input: Optional[dict] = None
+
+
+# Shared guideline for tools that execute code (bash, python).
+#
+# Why this is a shared constant rather than duplicated per tool: the two
+# tools are interchangeable for data exploration, so the guidance must not
+# drift between them.  It states the round-trip cost explicitly because the
+# model cannot observe it — it optimizes generation difficulty (one line is
+# easier to write than a paragraph), not the cost of a full turn.
+BATCHING_GUIDELINE = (
+    "Exploring unfamiliar data: dump breadth first — schema + one complete "
+    "sample + key aggregates in ONE script. Each tool call costs a full round "
+    "trip; batch independent questions instead of one fact per call."
+)
 
 
 def safe_execute(func):

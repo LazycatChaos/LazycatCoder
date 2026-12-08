@@ -10,7 +10,7 @@ Features:
 import os
 from pathlib import Path
 from typing import List, Optional
-from .base import Tool, ToolResult, ValidationResult
+from .base import Tool, ToolResult, ValidationResult, posix_path_hint
 
 
 class GlobTool(Tool):
@@ -20,11 +20,14 @@ class GlobTool(Tool):
     description = (
         "Find files matching a glob pattern. Supports ** for recursive matching (e.g. '**/*.py'). "
         "Results are sorted by modification time (most recent first) and limited to 100 files by default. "
-        "Use head_limit=0 for unlimited results."
+        "Use head_limit=0 for unlimited results. "
+        "ALWAYS use this instead of bash find/ls/Get-ChildItem for locating files. "
     )
 
     prompt_snippet = "Find files by glob pattern (e.g. '**/*.py')."
-    prompt_guidelines = []
+    prompt_guidelines = [
+        "ALWAYS use this tool instead of bash find/ls/Get-ChildItem for locating files.",
+    ]
 
     search_hint = "find files by pattern"
 
@@ -76,7 +79,7 @@ class GlobTool(Tool):
             if not p.exists():
                 return ValidationResult(
                     valid=False,
-                    message=f"Error: Path does not exist: {path}",
+                    message=f"Error: Path does not exist: {path}{posix_path_hint(path)}",
                     error_code=2
                 )
             if not p.is_dir():
@@ -97,7 +100,7 @@ class GlobTool(Tool):
     ) -> ToolResult:
         """Find files matching the glob pattern."""
         # Validate input
-        validation = self.validate_input(pattern)
+        validation = self.validate_input(pattern, path=path)
         if not validation.valid:
             return ToolResult(success=False, content=validation.message, error_code=validation.error_code)
 

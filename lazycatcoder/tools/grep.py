@@ -13,7 +13,7 @@ import subprocess
 import os
 from pathlib import Path
 from typing import List, Optional, Literal
-from .base import Tool, ToolResult, ValidationResult
+from .base import Tool, ToolResult, ValidationResult, posix_path_hint
 
 
 class GrepTool(Tool):
@@ -24,10 +24,14 @@ class GrepTool(Tool):
         "Search file contents with regex (ripgrep). "
         "Supports multiple output modes: 'content', 'files_with_matches', 'count'. "
         "Automatically excludes VCS directories. "
+        "ALWAYS use this instead of bash grep/rg/Select-String for searching files. "
     )
 
     prompt_snippet = "Search file contents with regex (ripgrep)."
-    prompt_guidelines = []
+    prompt_guidelines = [
+        "ALWAYS use this tool instead of bash grep/rg/Select-String for searching file contents.",
+        "bash-style flags are accepted as aliases: -A/-B/-C (context), -i (ignore case), -l (files only), -c (count).",
+    ]
 
     search_hint = "search file contents with regex"
 
@@ -59,6 +63,13 @@ class GrepTool(Tool):
             "head_limit": {"type": "integer", "description": "Maximum number of results to return (default: 250, 0 for unlimited)"},
             "offset": {"type": "integer", "description": "Number of results to skip (for pagination)"},
             "multiline": {"type": "boolean", "description": "Enable multiline mode"},
+            # bash 风格别名（与上面的参数等价，二者任选其一）
+            "-A": {"type": "integer", "description": "Alias for after_context"},
+            "-B": {"type": "integer", "description": "Alias for before_context"},
+            "-C": {"type": "integer", "description": "Alias for context"},
+            "-i": {"type": "boolean", "description": "Alias for case_insensitive"},
+            "-l": {"type": "boolean", "description": "Alias for output_mode='files_with_matches'"},
+            "-c": {"type": "boolean", "description": "Alias for output_mode='count'"},
         },
         "required": ["pattern"],
     }
@@ -73,8 +84,54 @@ class GrepTool(Tool):
         if path:
             p = Path(path).expanduser().resolve()
             if not p.exists():
-                return ValidationResult(valid=False, message=f"Error: Path does not exist: {path}", error_code=2)
+                return ValidationResult(valid=False, message=f"Error: Path does not exist: {path}{posix_path_hint(path)}", error_code=2)
         return ValidationResult(valid=True)
+
+    # bash/grep 风格参数名 → 本工具参数名。
+    # 模型习惯写 `-A 3` / `-i` / `-l`，schema 里没有这些键，直接展开会抛
+    # TypeError（session_1796107435 消息 9 的实证）。这里吸收并映射，
+    # 让两种写法都能用。
+    _FLAG_ALIASES = {
+        "-A": "after_context",
+        "-B": "before_context",
+        "-C": "context",
+        "-i": "case_insensitive",
+        "-n": "line_numbers",
+        "-l": "output_mode_files",
+        "-c": "output_mode_count",
+        "--files-with-matches": "output_mode_files",
+        "--count": "output_mode_count",
+        "--ignore-case": "case_insensitive",
+        "--line-number": "line_numbers",
+        "--after-context": "after_context",
+        "--before-context": "before_context",
+        "--context": "context",
+    }
+
+    def _apply_flag_aliases(self, kwargs: dict) -> dict:
+        """把 bash 风格参数名映射到本工具的参数名。
+
+        返回新的 kwargs 字典；无法识别的键原样保留（由调用方忽略）。
+        """
+        out = dict(kwargs)
+        for alias, target in self._FLAG_ALIASES.items():
+            if alias not in out:
+                continue
+            value = out.pop(alias)
+            if target == "output_mode_files":
+                out["output_mode"] = "files_with_matches"
+            elif target == "output_mode_count":
+                out["output_mode"] = "count"
+            elif target in ("case_insensitive", "line_numbers"):
+                # `-i` 可能被传成 True，也可能被传成字符串
+                out[target] = bool(value) if not isinstance(value, str) else value.lower() not in ("false", "0", "")
+            else:
+                # 上下文行数：可能是 int，也可能是字符串数字
+                try:
+                    out[target] = int(value)
+                except (TypeError, ValueError):
+                    pass
+        return out
 
     def execute(
             self,
@@ -91,7 +148,24 @@ class GrepTool(Tool):
             head_limit: Optional[int] = None,
             offset: int = 0,
             multiline: bool = False,
+            **kwargs,
     ) -> ToolResult:
+        # 吸收 bash 风格参数名（-A/-B/-C/-i/-l/-c 等），避免 TypeError。
+        if kwargs:
+            merged = self._apply_flag_aliases(kwargs)
+            path = merged.get("path", path)
+            glob = merged.get("glob", glob)
+            output_mode = merged.get("output_mode", output_mode)
+            before_context = merged.get("before_context", before_context)
+            after_context = merged.get("after_context", after_context)
+            context = merged.get("context", context)
+            line_numbers = merged.get("line_numbers", line_numbers)
+            case_insensitive = merged.get("case_insensitive", case_insensitive)
+            file_type = merged.get("file_type", file_type)
+            head_limit = merged.get("head_limit", head_limit)
+            offset = merged.get("offset", offset)
+            multiline = merged.get("multiline", multiline)
+
         validation = self.validate_input(pattern, path=path)
         if not validation.valid:
             return ToolResult(success=False, content=validation.message, error_code=validation.error_code)

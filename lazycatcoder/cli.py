@@ -332,6 +332,9 @@ def _repl(agent: Agent, config: Config):
                     for t in agent.tools:
                         if hasattr(t, 'workdir'):
                             t.workdir = new_dir
+                        # 0.4: 重置 bash 的 cd 跟踪值，否则旧目录永远压着新 workdir
+                        if hasattr(t, '_cwd'):
+                            t._cwd = None
                     console.print(f"Workdir set to [cyan]{new_dir}[/cyan]")
                 else:
                     console.print(f"[red]Directory not found: {new_dir}[/red]")

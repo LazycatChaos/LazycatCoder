@@ -3,6 +3,7 @@
 from typing import List, Optional, Dict
 from .base import Tool, ToolResult, HookAbortError
 from .bash import BashTool
+from .python_tool import PythonTool
 from .read import ReadFileTool
 from .write import WriteFileTool
 from .edit import EditFileTool
@@ -35,6 +36,7 @@ class ToolRegistry:
         """Register all default tools."""
         default_tools = [
             BashTool(),
+            PythonTool(),
             ReadFileTool(),
             WriteFileTool(),
             EditFileTool(),

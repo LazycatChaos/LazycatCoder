@@ -10,10 +10,10 @@ from lazycatcoder.tools import ALL_TOOLS, get_tool
 # --- Registry ---
 
 def test_tool_count():
-    """14 tools: bash, read_file, write_file, edit_file, delete_file,
+    """15 tools: bash, python, read_file, write_file, edit_file, delete_file,
     glob, grep, agent, todo_write, web_search, fetch_url, project_structure, get_file_symbols,
     activate_tool"""
-    assert len(ALL_TOOLS) == 14
+    assert len(ALL_TOOLS) == 15
 
 
 def test_all_tools_have_valid_schema():
@@ -90,7 +90,8 @@ def test_bash_truncates_long_output():
     with open(script, "w") as f:
         f.write("import sys; sys.stdout.write('x' * 20000)\n")
     try:
-        r = bash.execute(command=f"python {script}")
+        # 2.2: Git Bash 会把反斜杠当转义符吃掉，路径必须用正斜杠
+        r = bash.execute(command=f"python {script.replace(os.sep, '/')}")
         assert "truncated" in r.content
     finally:
         os.unlink(script)

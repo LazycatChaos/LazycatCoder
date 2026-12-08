@@ -26,6 +26,7 @@ from typing import Optional, Callable
 from .llm import LLM, StreamTimeoutError
 from .tools import ALL_TOOLS, get_tool, registry
 from .tools.base import Tool, ToolResult
+from .tools.bash import BashTool
 from .tools.agent import AgentTool
 from .tools.activate_tool import ActivateTool
 from .prompt import build_system_prompt
@@ -137,6 +138,9 @@ class Agent:
                 t.workdir = self.workdir
             if hasattr(t, 'venv_path') and self.venv_path:
                 t.venv_path = self.venv_path
+            # 1.2: spill 目录按 session 隔离（库模式无 session_id 时工具自身 fallback）
+            if hasattr(t, 'session_id') and self.session_id:
+                t.session_id = self.session_id
 
         # Lock to protect messages during background autocompact
         self._messages_lock = threading.Lock()
@@ -144,6 +148,15 @@ class Agent:
         # Cancellation token (set by Ctrl+C or /cancel)
         # threading.Event is thread-safe and can be waited on with a timeout
         self._cancel_event = threading.Event()
+
+        # Wire up cancellation callback so long-running tools (e.g. bash)
+        # can poll the agent's cancel event and kill their subprocess.
+        # Note: is_cancelled is a property (returns bool), so bind a lambda.
+        # Covers both self.tools and the global registry instances — _exec_tool
+        # dispatches via registry.get(), which may be a different object.
+        for t in list(self.tools) + list(self.registry.all_tools().values()):
+            if hasattr(t, '_is_cancelled') and getattr(t, '_is_cancelled', None) is None:
+                t._is_cancelled = lambda: self._cancel_event.is_set()
 
         # Previous SIGINT handler — saved during chat() to restore later
         self._prev_sigint = None
@@ -267,6 +280,12 @@ class Agent:
 
     def _build_prompt(self) -> str:
         """Build system prompt from active + inactive tools."""
+        # Shell-dependent tool text (description + guidelines) is computed from
+        # the *detected* shell, not the platform.  Without this call the class
+        # defaults (PowerShell) are rendered even when Git Bash is in use, and
+        # the model is told to use cmdlets that don't exist (session_1796280053:
+        # Get-Item/Get-Content → command not found, 2 wasted calls).
+        BashTool.refresh_description()
         active = self._active_tools()
         all_tools = self.registry.all_tools()
         inactive = [
@@ -717,16 +736,32 @@ class Agent:
                 is_error = True
                 return content
 
-            # Execute with timeout protection (0 = no timeout)
+            # Execute with timeout protection (0 = no timeout).
+            # Wait in small steps so the main thread stays responsive to
+            # SIGINT (the cancel event handler can only run while the main
+            # thread executes bytecode, not while blocked in future.result()).
             tool_timeout = getattr(tool, 'timeout', 120)
             if tool_timeout and tool_timeout > 0:
                 with concurrent.futures.ThreadPoolExecutor(1) as pool:
                     future = pool.submit(tool.execute, **kwargs)
-                    try:
-                        result = future.result(timeout=tool_timeout)
-                    except concurrent.futures.TimeoutError:
-                        is_error = True
-                        return f"Error: Tool '{tc.name}' timed out after {tool_timeout}s"
+                    deadline = time.monotonic() + tool_timeout
+                    while True:
+                        try:
+                            result = future.result(timeout=0.5)
+                            break
+                        except concurrent.futures.TimeoutError:
+                            if self._cancel_event.is_set():
+                                # Give the tool a brief grace period to
+                                # notice cancellation via its own polling
+                                # (e.g. bash _is_cancelled) and return.
+                                try:
+                                    result = future.result(timeout=3)
+                                except concurrent.futures.TimeoutError:
+                                    result = f"Error: Tool '{tc.name}' cancelled (did not stop within grace period)"
+                                break
+                            if time.monotonic() >= deadline:
+                                is_error = True
+                                return f"Error: Tool '{tc.name}' timed out after {tool_timeout}s"
             else:
                 result = tool.execute(**kwargs)
 
@@ -913,11 +948,6 @@ class Agent:
         retained = [m for m in evicted if getattr(m, "llm_visible", True)]
 
         self.messages[:] = retained + window
-
-    def get_turn_errors(self) -> list[dict]:
-            # Ensure lock is released if we still hold it
-            if self._messages_lock.locked():
-                self._messages_lock.release()
 
     def get_turn_errors(self) -> list[dict]:
         """Get errors from the current turn only (using watermark)."""

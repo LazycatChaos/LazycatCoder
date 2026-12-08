@@ -8,7 +8,7 @@ reading the full code.
 import ast
 from pathlib import Path
 from typing import Optional
-from .base import Tool, ToolResult, ValidationResult
+from .base import Tool, ToolResult, ValidationResult, posix_path_hint
 
 
 class GetFileSymbolsTool(Tool):
@@ -65,7 +65,7 @@ class GetFileSymbolsTool(Tool):
         if not p.exists():
             return ValidationResult(
                 valid=False,
-                message=f"Error: File does not exist: {filepath}",
+                message=f"Error: File does not exist: {filepath}{posix_path_hint(filepath)}",
                 error_code=2,
             )
         if p.suffix != ".py":

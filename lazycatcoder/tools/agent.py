@@ -52,9 +52,19 @@ class AgentTool(Tool):
         from ..agent import Agent
 
         parent = self._parent_agent
+        # 0.4: BashTool 克隆——子 agent 的 cd 跟踪与父隔离（workdir/venv 继承），
+        # 防止并行编排下子 agent 的 cwd 覆写父 agent 的工具状态。
+        sub_tools = []
+        for t in parent.tools:
+            if t.name == "agent":
+                continue  # no recursive agents
+            if hasattr(t, "clone") and callable(getattr(t, "clone")):
+                sub_tools.append(t.clone())
+            else:
+                sub_tools.append(t)
         sub = Agent(
             llm=parent.llm,
-            tools=[t for t in parent.tools if t.name != "agent"],  # no recursive agents
+            tools=sub_tools,
             max_context_tokens=parent.context.max_tokens,
             max_rounds=20,
             workdir=parent.workdir,  # inherit parent's workdir for path normalization
